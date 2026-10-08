@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 #include <iostream>
 #include <iterator>
+#include <optional>
 #include <regex>
 #include <spdlog/sinks/ostream_sink.h>
 #include <sstream>
@@ -1583,7 +1584,91 @@ TEST(RunSubcommand, DebugInfoWarnsForAComponent) {
   EXPECT_NE(Warnings.find("--debug-info has no effect on a component"),
             std::string::npos)
       << Warnings;
+  const auto OptimizeWarnings = loggedWarnings([&]() {
+    Status = callRun({"--enable-component", "--run-mode=jit", "--optimize", "3",
+                      Path.c_str(), "f"});
+  });
+  EXPECT_EQ(Status, EXIT_SUCCESS);
+  EXPECT_NE(OptimizeWarnings.find("--optimize has no effect on a component"),
+            std::string::npos)
+      << OptimizeWarnings;
 #endif
+}
+
+TEST(RunSubcommand, OptimizeLevel) {
+  std::string PathStr = simplePath();
+  const char *Path = PathStr.c_str();
+  int Status = EXIT_FAILURE;
+
+  auto Warnings = loggedWarnings([&]() {
+    Status = callRun({"--run-mode=interpreter", "--optimize", "2", "--reactor",
+                      Path, "add", "1", "2"});
+  });
+  EXPECT_EQ(Status, EXIT_SUCCESS);
+  EXPECT_NE(Warnings.find("--optimize has an effect only with"),
+            std::string::npos)
+      << Warnings;
+
+#ifdef WASMEDGE_USE_LLVM
+  for (const auto &[Name, Level] : WasmEdge::Driver::OptimizationLevels) {
+    for (const char *Mode : {"--run-mode=jit", "--run-mode=lazyjit"}) {
+      Warnings = loggedWarnings([&, Name = Name]() {
+        Status = callRun({Mode, "--debug-info", "--optimize", Name.data(),
+                          "--reactor", Path, "add", "1", "2"});
+      });
+      EXPECT_EQ(Status, EXIT_SUCCESS) << Mode << " " << Name;
+      EXPECT_EQ(Warnings.find("--optimize"), std::string::npos)
+          << Mode << " " << Name << ": " << Warnings;
+    }
+  }
+
+  Warnings = loggedWarnings([&]() {
+    Status = callRun({"--run-mode=jit", "--optimize", "invalid", "--reactor",
+                      Path, "add", "1", "2"});
+  });
+  EXPECT_EQ(Status, EXIT_SUCCESS);
+  EXPECT_NE(Warnings.find("Unknown --optimize value: \"invalid\"; using 1"),
+            std::string::npos)
+      << Warnings;
+  Warnings = loggedWarnings([&]() {
+    Status = callRun({"--run-mode=jit", "--debug-info", "--optimize", "invalid",
+                      "--reactor", Path, "add", "1", "2"});
+  });
+  EXPECT_EQ(Status, EXIT_SUCCESS);
+  EXPECT_NE(Warnings.find("Unknown --optimize value: \"invalid\"; using g"),
+            std::string::npos)
+      << Warnings;
+  Warnings = loggedWarnings([&]() {
+    Status = callRun(
+        {"--run-mode=jit", "--optimize=", "--reactor", Path, "add", "1", "2"});
+  });
+  EXPECT_EQ(Status, EXIT_SUCCESS);
+  EXPECT_NE(Warnings.find("Unknown --optimize value: \"\"; using 1"),
+            std::string::npos)
+      << Warnings;
+#endif
+}
+
+TEST(RunSubcommand, JITOptimizationLevel) {
+  using WasmEdge::CompilerConfigure;
+  using WasmEdge::Driver::jitOptimizationLevel;
+  EXPECT_EQ(jitOptimizationLevel(false, std::nullopt),
+            CompilerConfigure::OptimizationLevel::O1);
+  EXPECT_EQ(jitOptimizationLevel(true, std::nullopt),
+            CompilerConfigure::OptimizationLevel::Og);
+  for (const bool DebugInfo : {false, true}) {
+    for (const auto &[Name, Level] : WasmEdge::Driver::OptimizationLevels) {
+      EXPECT_EQ(jitOptimizationLevel(DebugInfo, std::string(Name)), Level)
+          << Name;
+    }
+  }
+  std::optional<CompilerConfigure::OptimizationLevel> Level;
+  const auto Warnings = loggedWarnings(
+      [&]() { Level = jitOptimizationLevel(true, std::string()); });
+  EXPECT_EQ(Level, CompilerConfigure::OptimizationLevel::Og);
+  EXPECT_NE(Warnings.find("Unknown --optimize value: \"\"; using g"),
+            std::string::npos)
+      << Warnings;
 }
 
 TEST(RunSubcommand, GlobalFlags) {
