@@ -108,6 +108,9 @@ jobs:
       - name: Test
         if: ${{ !matrix.coverage && !matrix.fuzzing && matrix.tests }}
         run: |
+          if ninja -C build -t query wast2wat > /dev/null 2>&1; then
+            cmake --build build --target wast2wat
+          fi
           export LD_LIBRARY_PATH="$(pwd)/build/lib/api:$LD_LIBRARY_PATH"
           cd build
           ./tools/wasmedge/wasmedge -v
