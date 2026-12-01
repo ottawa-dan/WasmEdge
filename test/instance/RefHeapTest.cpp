@@ -12,6 +12,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -128,6 +129,14 @@ REFHEAP_TEST_NOINLINE void operator delete(void *P, std::size_t) noexcept {
 }
 
 namespace WasmEdge::Runtime {
+struct RefHeapTestAccess {
+  static void setResetChunk(RefHeap &Heap,
+                            Allocator::ResetResult (*Fn)(uint8_t *,
+                                                         uint64_t) noexcept) {
+    Heap.ResetChunk = Fn;
+  }
+};
+
 template <> struct HeapTraits<Hidden> {
   static constexpr HeapKind Kind = HeapKind::Exception;
 };
@@ -235,6 +244,84 @@ TEST_P(RefHeapModes, LargeData) {
   }
   EXPECT_FALSE(dataSpan(*Heap, *A, 0, 128));
   EXPECT_FALSE(dataSpan(*Heap, *A, 65536, 16));
+}
+
+TEST_P(RefHeapModes, LargeDataReuseIsZero) {
+  constexpr uint64_t Payload = 200000 - sizeof(HeapHeader);
+  auto Heap = makeHeap(GetParam());
+  ASSERT_TRUE(Heap) << "heap creation failed";
+  auto A = Heap->allocate(HeapKind::Array, 200000);
+  ASSERT_TRUE(A);
+  auto *Bytes = dataSpan(*Heap, *A, sizeof(HeapHeader), Payload);
+  ASSERT_NE(Bytes, nullptr);
+  std::memset(Bytes, 0xab, Payload);
+  Heap->free(*A);
+  auto B = Heap->allocate(HeapKind::Array, 200000);
+  ASSERT_TRUE(B);
+  EXPECT_EQ(*B, *A);
+  Bytes = dataSpan(*Heap, *B, sizeof(HeapHeader), Payload);
+  ASSERT_NE(Bytes, nullptr);
+  EXPECT_TRUE(std::all_of(Bytes, Bytes + Payload,
+                          [](uint8_t Byte) { return Byte == 0; }));
+}
+
+/// Resets that leave a slot of at least this size decommitted.
+uint64_t FailingResetSize = 0;
+
+WasmEdge::Allocator::ResetResult fakeReset(uint8_t *Pointer,
+                                           uint64_t Size) noexcept {
+  if (Size >= FailingResetSize) {
+    return WasmEdge::Allocator::ResetResult::Decommitted;
+  }
+  std::memset(Pointer, 0, Size);
+  return WasmEdge::Allocator::ResetResult::Zeroed;
+}
+
+TEST_P(RefHeapModes, DecommittedDataWaitsForRecommit) {
+  constexpr uint64_t SmallSize = 200000;
+  constexpr uint64_t BigSize = 600000;
+  auto Heap = makeHeap(GetParam());
+  ASSERT_TRUE(Heap) << "heap creation failed";
+  Runtime::RefHeapTestAccess::setResetChunk(*Heap, &fakeReset);
+  auto Small = Heap->allocate(HeapKind::Array, SmallSize);
+  ASSERT_TRUE(Small);
+  auto Big = Heap->allocate(HeapKind::Array, BigSize);
+  ASSERT_TRUE(Big);
+  for (const auto &[Off, Size] :
+       {std::pair{*Small, SmallSize}, std::pair{*Big, BigSize}}) {
+    auto *Bytes =
+        dataSpan(*Heap, Off, sizeof(HeapHeader), Size - sizeof(HeapHeader));
+    ASSERT_NE(Bytes, nullptr);
+    std::memset(Bytes, 0xab, Size - sizeof(HeapHeader));
+  }
+
+  FailingResetSize = 0;
+  Heap->free(*Small);
+  Heap->free(*Big);
+  auto Other = Heap->allocate(HeapKind::Array, SmallSize);
+  ASSERT_TRUE(Other);
+  EXPECT_NE(*Other, *Small);
+  EXPECT_NE(*Other, *Big);
+
+  FailingResetSize = BigSize;
+  auto Reused = Heap->allocate(HeapKind::Array, SmallSize);
+  ASSERT_TRUE(Reused);
+  EXPECT_EQ(*Reused, *Small);
+  auto *Bytes = dataSpan(*Heap, *Reused, sizeof(HeapHeader),
+                         SmallSize - sizeof(HeapHeader));
+  ASSERT_NE(Bytes, nullptr);
+  EXPECT_TRUE(std::all_of(Bytes, Bytes + SmallSize - sizeof(HeapHeader),
+                          [](uint8_t Byte) { return Byte == 0; }));
+
+  FailingResetSize = UINT64_MAX;
+  auto BigReused = Heap->allocate(HeapKind::Array, BigSize);
+  ASSERT_TRUE(BigReused);
+  EXPECT_EQ(*BigReused, *Big);
+  Bytes = dataSpan(*Heap, *BigReused, sizeof(HeapHeader),
+                   BigSize - sizeof(HeapHeader));
+  ASSERT_NE(Bytes, nullptr);
+  EXPECT_TRUE(std::all_of(Bytes, Bytes + BigSize - sizeof(HeapHeader),
+                          [](uint8_t Byte) { return Byte == 0; }));
 }
 
 TEST_P(RefHeapModes, ObjectSlots) {
@@ -884,9 +971,16 @@ TEST(RefHeap, Modes) {
       RefHeap::kBlockSize % static_cast<unsigned long>(PageSize) == 0;
 #endif
   EXPECT_EQ(RefHeap::isModeSupported(HeapMode::Chunk), BlockAlignedPages);
+#if WASMEDGE_OS_WINDOWS || ((WASMEDGE_OS_LINUX || WASMEDGE_OS_MACOS) &&        \
+                            (defined(__x86_64__) || defined(__aarch64__) ||    \
+                             (defined(__riscv) && __riscv_xlen == 64)))
   EXPECT_EQ(RefHeap::isModeSupported(HeapMode::Flat),
-            BlockAlignedPages && WASMEDGE_ALLOCATOR_IS_STABLE &&
-                sizeof(void *) == 8);
+            BlockAlignedPages && sizeof(void *) == 8);
+#else
+  if (!BlockAlignedPages || sizeof(void *) != 8) {
+    EXPECT_FALSE(RefHeap::isModeSupported(HeapMode::Flat));
+  }
+#endif
   if (!RefHeap::isModeSupported(HeapMode::Chunk)) {
     const auto Heap = RefHeap::create(RefHeap::Limits{});
     ASSERT_FALSE(Heap);

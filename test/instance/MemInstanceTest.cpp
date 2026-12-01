@@ -21,6 +21,11 @@
 #include "system/allocator.h"
 #include "vm/vm.h"
 
+#if WASMEDGE_OS_LINUX && defined(HAVE_MMAP)
+#include <sys/mman.h>
+#endif
+
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <gtest/gtest.h>
@@ -52,6 +57,65 @@ TEST(AllocatorTest, ShrinkAndRegrow) {
       std::all_of(Pointer, Pointer + PageSize, [](Byte B) { return B == 0; }));
   Allocator::release(Pointer, 1);
 }
+
+struct ChunkDeleter {
+  uint64_t Size;
+  void operator()(uint8_t *Pointer) const noexcept {
+    Allocator::release_chunk(Pointer, Size);
+  }
+};
+using ChunkPtr = std::unique_ptr<uint8_t, ChunkDeleter>;
+
+ChunkPtr allocateFilledChunk(uint64_t Size, Byte Fill) {
+  ChunkPtr Chunk(Allocator::allocate_chunk(Size), ChunkDeleter{Size});
+  if (Chunk) {
+    std::fill_n(Chunk.get(), Size, Fill);
+  }
+  return Chunk;
+}
+
+bool allBytesAre(const uint8_t *Pointer, uint64_t Size, Byte Value) {
+  return std::all_of(Pointer, Pointer + Size,
+                     [Value](Byte B) { return B == Value; });
+}
+
+#if WASMEDGE_OS_WINDOWS || (WASMEDGE_OS_LINUX && defined(HAVE_MMAP))
+TEST(AllocatorTest, ResetChunkZeroesPages) {
+  constexpr uint64_t Size = 65536;
+  auto Chunk = allocateFilledChunk(Size, 0xA5);
+  ASSERT_TRUE(Chunk);
+  ASSERT_EQ(Allocator::reset_chunk(Chunk.get(), Size),
+            Allocator::ResetResult::Zeroed);
+  EXPECT_TRUE(allBytesAre(Chunk.get(), Size, 0));
+  std::fill_n(Chunk.get(), Size, 0x5A);
+  EXPECT_TRUE(allBytesAre(Chunk.get(), Size, 0x5A));
+}
+#else
+TEST(AllocatorTest, ResetChunkKeepsPagesWithoutDiscard) {
+  constexpr uint64_t Size = 65536;
+  auto Chunk = allocateFilledChunk(Size, 0xA5);
+  ASSERT_TRUE(Chunk);
+  ASSERT_EQ(Allocator::reset_chunk(Chunk.get(), Size),
+            Allocator::ResetResult::Unchanged);
+  EXPECT_TRUE(allBytesAre(Chunk.get(), Size, 0xA5));
+}
+#endif
+
+#if WASMEDGE_OS_LINUX && defined(HAVE_MMAP)
+TEST(AllocatorTest, ResetChunkKeepsLockedPages) {
+  constexpr uint64_t Size = 65536;
+  auto Chunk = allocateFilledChunk(Size, 0xA5);
+  ASSERT_TRUE(Chunk);
+  if (mlock(Chunk.get(), Size) != 0) {
+    GTEST_SKIP() << "mlock failed";
+  }
+  ASSERT_EQ(Allocator::reset_chunk(Chunk.get(), Size),
+            Allocator::ResetResult::Unchanged);
+  EXPECT_TRUE(allBytesAre(Chunk.get(), Size, 0xA5));
+  std::fill_n(Chunk.get(), Size, 0x5A);
+  EXPECT_TRUE(allBytesAre(Chunk.get(), Size, 0x5A));
+}
+#endif
 
 #if WASMEDGE_OS_WINDOWS ||                                                     \
     (defined(HAVE_MMAP) &&                                                     \
