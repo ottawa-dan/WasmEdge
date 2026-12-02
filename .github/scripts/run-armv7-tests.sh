@@ -46,15 +46,13 @@ fi
 # spec test suite runs in the interpreter to cover the chunk mode decode on
 # a 32-bit target.
 #
-# Compiled code support on ARMv7 is limited, also without the reference heap.
-# Compiled code that passes a reference to the runtime, such as a call_ref or
-# a struct access, gives wrong results, and several linear memory spec suites
-# fail. wasmedgeLLVMCoreTests runs only the compiled cases that work: the
-# call_indirect decode of heap offsets, the i31 encoding, native shared
-# libraries that run compiled code, and a universal wasm file with scalar code.
+# wasmedgeLLVMCoreTests runs the compiled cases that do not depend on the
+# linear memory spec suites, several of which fail on ARMv7, also without the
+# reference heap. An idempotent atomic access out of bounds does not trap in
+# compiled code on ARMv7, so AOTAtomicRMW does not run.
 #
-# wasmedgeExecutorRegressionTests runs without its JIT cases for the same
-# reason. LLVM also cannot select froundeven for the SIMD NaN case on ARMv7.
+# wasmedgeExecutorRegressionTests runs without the JIT SIMD NaN case, because
+# LLVM cannot select froundeven for it on ARMv7.
 #
 # Under QEMU, the address space limit of RefHeap.NoHeapGivesErrors does not
 # stop the heap of the emulated process, so that test runs only natively.
@@ -86,7 +84,9 @@ TESTS="
 
 test_filter() {
   case "$1" in
-    wasmedgeExecutorRegressionTests) echo "-*JIT*" ;;
+    wasmedgeExecutorRegressionTests)
+      echo "-ExecutorRegression.SimdNaNResultsAreArithmeticJIT"
+      ;;
     wasmedgeRuntimeInstanceTests)
       if [ "$USE_QEMU" -eq 1 ]; then
         echo "-RefHeap.NoHeapGivesErrors"
@@ -95,7 +95,7 @@ test_filter() {
       fi
       ;;
     wasmedgeLLVMCoreTests)
-      echo "AOTCrossModule.CallIndirectDecodesOffset:I31Encoding.*:AsyncRunWsmFile.NativeInterruptTest:AsyncExecute.NativeInterruptTest:NativeRunMode.*:AOTVersion.UniversalScalarWasmDropsOtherVersion:AOTVersion.UniversalCallIndirectWasmNamesHeapMode"
+      echo "AOTCrossModule.*:AOTGCField.*:AOTNullLocal.*:AOTRefValue.*:AOTTmpValues.*:AOTMemory64.*:AOTAtomicStore.*:AOTVersion.*:I31Encoding.*:SIMDNaN.*:Async*:NativeRunMode.*"
       ;;
     *) echo "*" ;;
   esac
