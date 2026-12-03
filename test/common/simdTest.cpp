@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 #include <iomanip>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -210,7 +211,9 @@ template <class T> WasmEdge::FloatBits<T> signalingNaNBits() {
 // The values end with a signaling NaN.
 template <class T> std::vector<T> roundingValues() {
   using L = std::numeric_limits<T>;
-  const T Magic = static_cast<T>(1ULL << (L::digits - 1));
+  using Bits = WasmEdge::FloatBits<T>;
+  // Magnitudes from FirstAllIntegral up have no fraction bits.
+  const T FirstAllIntegral = static_cast<T>(1ULL << (L::digits - 1));
   const T BelowHalf = std::nextafter(T(0.5), T(0));
   std::vector<T> V{
       T(0),           T(-0.0),         T(0.5),           T(-0.5),
@@ -220,15 +223,51 @@ template <class T> std::vector<T> roundingValues() {
       L::max(),       L::lowest(),     L::infinity(),    -L::infinity(),
       L::quiet_NaN(), -L::quiet_NaN(), T(0.001),         T(-0.001),
       T(1e-30),       T(1e30)};
-  for (const T B : {Magic, -Magic, Magic / 2, -Magic / 2}) {
+  for (const T B : {FirstAllIntegral, -FirstAllIntegral, FirstAllIntegral / 2,
+                    -FirstAllIntegral / 2}) {
     V.insert(V.end(), {B - T(1), B - T(0.5), B, B + T(0.5), B + T(1),
                        std::nextafter(B, T(0))});
   }
-  // The thresholds and ties and their neighbors, in both lane orders.
-  for (const T B : {T(0.5), T(1), T(1.5), T(2.5), Magic}) {
-    const T Below = std::nextafter(B, T(0));
-    const T Above = std::nextafter(B, 2 * B);
-    V.insert(V.end(), {Below, Above, Above, Below, B, Below, Above, B});
+  // Each pair below starts a batch of two double lanes.
+  if (V.size() % 2 != 0) {
+    V.push_back(T(0));
+  }
+  // The thresholds and ties of each sign with both neighbors. In two double
+  // lanes, each pair of neighbors appears in both lane orders. The unit of a
+  // double tie at 2^21, 2^20 and 2^19 is bit 31, 32 and 33, and the ties at
+  // + 0.5 and + 1.5 round down and up.
+  for (const T B :
+       {T(0.5), T(1), T(1.5), T(2.5), T(524288.5), T(524289.5), T(1048576.5),
+        T(1048577.5), T(2097152.5), T(2097153.5), FirstAllIntegral}) {
+    for (const T S : {B, -B}) {
+      const T Smaller = std::nextafter(S, T(0));
+      const T Larger = std::nextafter(S, 2 * S);
+      V.insert(V.end(),
+               {Smaller, Larger, Larger, Smaller, S, Smaller, Larger, S});
+    }
+  }
+  // Two double lanes with different exponents need different shifts.
+  const T NearIntegral = std::nextafter(FirstAllIntegral, T(0));
+  V.insert(V.end(), {T(1.75), NearIntegral, NearIntegral, T(1.75)});
+  // Fixed-seed bit patterns cover both 32-bit halves of a double. Every other
+  // pattern gets an exponent near the range that has fraction bits.
+  constexpr int MantissaBits = L::digits - 1;
+  constexpr Bits Bias = L::max_exponent - 1;
+  constexpr Bits ExponentMask = (2 * Bias + 1) << MantissaBits;
+  // Reserve room for the raw patterns and the signaling NaN, because vector
+  // growth copies the values as floats.
+  constexpr int PatternCount = 64;
+  V.reserve(V.size() + PatternCount + 1);
+  std::mt19937_64 Random(1);
+  for (int I = 0; I < PatternCount; ++I) {
+    auto Pattern = static_cast<Bits>(Random());
+    if (I % 2 == 1) {
+      const auto Exponent =
+          static_cast<Bits>(Bias - 2 + Random() % (MantissaBits + 4));
+      Pattern = (Pattern & ~ExponentMask) | (Exponent << MantissaBits);
+    }
+    V.emplace_back();
+    std::memcpy(&V.back(), &Pattern, sizeof(T));
   }
   // An x87 copy quiets a signaling NaN, so write it from its bits, last.
   const auto Signaling = signalingNaNBits<T>();
@@ -323,12 +362,27 @@ void expectLanes(const LaneOp<F, T> &Op, const Lanes<F, T> &In,
   }
 }
 
-// Calls Check with each batch of Values as lanes and as a vector.
+// Reads the lanes of X as integer bits, with no floating-point transfer.
+template <class F, class T> auto laneBits(const V16<F, T> &X) {
+  return cxx20::bit_cast<std::array<WasmEdge::FloatBits<T>, V16<F, T>::size>>(
+      X);
+}
+
+// Calls Check with each batch of Values as lanes and as a vector. The vector
+// must hold the bytes of Values, so no transfer quiets a signaling NaN.
 template <class F, class T, class C>
 void forEachBatch(WasmEdge::Span<const T> Values, C Check) {
+  using Bits = WasmEdge::FloatBits<T>;
   for (std::size_t K = 0; K < Values.size(); K += V16<F, T>::size) {
     const auto In = loadLanes<F, T>(Values.data(), Values.size(), K);
-    Check(In, toVector<F, T>(In));
+    const auto X = toVector<F, T>(In);
+    const auto Got = laneBits<F, T>(X);
+    for (std::size_t I = 0; I < Got.size(); ++I) {
+      Bits Want;
+      std::memcpy(&Want, &Values[(K + I) % Values.size()], sizeof(T));
+      ASSERT_EQ(Got[I], Want) << "lane " << I << " of the batch at " << K;
+    }
+    Check(In, X);
     if (::testing::Test::HasFatalFailure()) {
       return;
     }
@@ -428,6 +482,83 @@ template <class F> constexpr bool usesSse2RoundingFallback() {
 #endif
   } else {
     return false;
+  }
+}
+
+template <class F, class T>
+using PerLaneBits =
+    std::array<WasmEdge::FloatBits<T>, V16<F, T>::size * V16<F, T>::size>;
+
+// The bits of batches with a signaling NaN in one lane and finite values in
+// the others, one batch for each lane.
+template <class F, class T> PerLaneBits<F, T> signalingNaNInEachLane() {
+  constexpr std::size_t N = V16<F, T>::size;
+  const std::array<WasmEdge::FloatBits<T>, 2> Finite{bitsOf(T(1.5)),
+                                                     bitsOf(T(-2.5))};
+  PerLaneBits<F, T> Bits;
+  for (std::size_t Batch = 0; Batch < N; ++Batch) {
+    for (std::size_t Lane = 0; Lane < N; ++Lane) {
+      Bits[Batch * N + Lane] =
+          Lane == Batch ? signalingNaNBits<T>() : Finite[Lane % 2];
+    }
+  }
+  return Bits;
+}
+
+// Copies bit patterns into floating-point values byte for byte.
+template <class T, class B, std::size_t N>
+std::array<T, N> fromBits(const std::array<B, N> &Bits) {
+  static_assert(sizeof(B) == sizeof(T));
+  std::array<T, N> Values;
+  std::memcpy(Values.data(), Bits.data(), Values.size() * sizeof(T));
+  return Values;
+}
+
+// The SSE2 rounding keeps the sign and payload of a NaN and sets its quiet bit.
+// The payloads use the low word, the high word or both words of a double. In
+// the mixed batches, a signaling NaN and a finite value appear in both lane
+// orders. Each lane also gets a signaling NaN in a batch of its own.
+template <class F, class T> void checkFallbackNaNBits() {
+  using Bits = WasmEdge::FloatBits<T>;
+  const Bits Sign = Bits{1} << (sizeof(T) * 8 - 1);
+  const Bits Quiet = WasmEdge::QuietBit<T>;
+  const Bits Infinity = bitsOf(std::numeric_limits<T>::infinity());
+  const Bits Signaling = signalingNaNBits<T>() | Bits{4};
+  const Bits High = Infinity | (Quiet >> 1);
+  const Bits Wide = Signaling | High;
+  const Bits Finite = bitsOf(T(1.5));
+  const Bits NegativeFinite = bitsOf(T(-2.5));
+  const std::array<Bits, 12> Patterns{Signaling,
+                                      Finite,
+                                      Finite,
+                                      Signaling,
+                                      Signaling ^ Sign ^ Bits{1},
+                                      NegativeFinite,
+                                      High,
+                                      Wide,
+                                      Signaling | Quiet | Sign,
+                                      Infinity | Quiet,
+                                      NegativeFinite,
+                                      Wide | Quiet | Sign};
+  const auto Values = fromBits<T>(Patterns);
+  const auto PerLane = fromBits<T>(signalingNaNInEachLane<F, T>());
+  for (const auto &Op : roundOps<F, T>()) {
+    for (const WasmEdge::Span<const T> Batches :
+         {WasmEdge::Span<const T>(Values), WasmEdge::Span<const T>(PerLane)}) {
+      forEachBatch<F, T>(Batches, [&](const Lanes<F, T> &In,
+                                      const V16<F, T> &X) {
+        const auto Inputs = laneBits<F, T>(X);
+        const auto Outputs = laneBits<F, T>(Op.Vector(X));
+        for (std::size_t I = 0; I < In.size(); ++I) {
+          const Bits Input = Inputs[I];
+          const Bits Want = (Input & ~Sign) > Infinity
+                                ? Input | Quiet
+                                : bitsOf(Op.Scalar(In[I]));
+          EXPECT_EQ(Outputs[I], Want) << Op.Name << " of 0x" << std::hex
+                                      << Input << " in lane " << std::dec << I;
+        }
+      });
+    }
   }
 }
 
@@ -601,18 +732,24 @@ template <class F, class T> void checkRoundingRaisesNoException() {
   ASSERT_NE(_mm_getcsr() & MxcsrInexact, 0U) << "no MXCSR flag was detected";
   const auto Values = roundingValues<T>();
   ASSERT_TRUE(endsWithSignalingNaN(Values));
+  const auto PerLane = fromBits<T>(signalingNaNInEachLane<F, T>());
   for (const auto &Op : roundOps<F, T>()) {
-    forEachBatch<F, T>(Values, [&Op](const Lanes<F, T> &In, const V &X) {
-      V Y{};
-      clearExceptionFlags();
-      applyOpaque<F, T>(Op.Vector, X, Y);
-      const int Raised = std::fetestexcept(FE_ALL_EXCEPT);
-      const unsigned int Flags = _mm_getcsr() & MxcsrExceptionFlags;
-      EXPECT_EQ(Raised, 0) << Op.Name << " of " << ::testing::PrintToString(In)
-                           << " raised the exceptions 0x" << std::hex << Raised;
-      EXPECT_EQ(Flags, 0U) << Op.Name << " of " << ::testing::PrintToString(In)
-                           << " set the MXCSR flags 0x" << std::hex << Flags;
-    });
+    for (const WasmEdge::Span<const T> Batches :
+         {WasmEdge::Span<const T>(Values), WasmEdge::Span<const T>(PerLane)}) {
+      forEachBatch<F, T>(Batches, [&Op](const Lanes<F, T> &In, const V &X) {
+        V Y{};
+        clearExceptionFlags();
+        applyOpaque<F, T>(Op.Vector, X, Y);
+        const int Raised = std::fetestexcept(FE_ALL_EXCEPT);
+        const unsigned int Flags = _mm_getcsr() & MxcsrExceptionFlags;
+        EXPECT_EQ(Raised, 0)
+            << Op.Name << " of " << ::testing::PrintToString(In)
+            << " raised the exceptions 0x" << std::hex << Raised;
+        EXPECT_EQ(Flags, 0U)
+            << Op.Name << " of " << ::testing::PrintToString(In)
+            << " set the MXCSR flags 0x" << std::hex << Flags;
+      });
+    }
   }
 }
 #endif
@@ -853,6 +990,17 @@ TYPED_TEST(SimdTest, RoundingMatchesScalar) {
 }
 
 #if defined(_M_X64) || defined(__SSE2__)
+// Other backends round NaNs with an instruction or a library call, so only the
+// SSE2 code has its own guarantee for the NaN bits.
+TYPED_TEST(SimdTest, Sse2RoundingKeepsNaNBits) {
+  if constexpr (!usesSse2RoundingFallback<TypeParam>()) {
+    GTEST_SKIP() << "only the x86 rounding without SSE4.1 is checked";
+  } else {
+    ASSERT_NO_FATAL_FAILURE((checkFallbackNaNBits<TypeParam, float>()));
+    checkFallbackNaNBits<TypeParam, double>();
+  }
+}
+
 TYPED_TEST(SimdTest, RoundingIgnoresRoundingMode) {
   if constexpr (constexpr const char *Reason =
                     environmentSkipReason<TypeParam>();
