@@ -346,17 +346,18 @@ template <class T, simd_size_type N> struct simd_backend<T, m128i_abi<N>> {
     const storage_type OneBits = Splat(exponent_bias << mantissa_bits);
     const storage_type Sign = bit_and(A, SignMask);
     const storage_type Abs = _mm_andnot_si128(SignMask, A);
-    [[maybe_unused]] const storage_type Positive =
-        signed_backend::eq(Sign, Zero);
-    [[maybe_unused]] const storage_type NonZero = less_nonnegative(Zero, Abs);
+    constexpr bool Directed =
+        R == std::round_toward_infinity || R == std::round_toward_neg_infinity;
+    // A directed mode rounds an inexact lane away from zero when the sign of
+    // the lane matches the direction.
+    [[maybe_unused]] const storage_type Away = signed_backend::eq(
+        Sign, R == std::round_toward_infinity ? Zero : SignMask);
 
     // |A| < 1 rounds to zero or to one with the sign of A.
     storage_type Small = Sign;
-    if constexpr (R == std::round_toward_infinity) {
-      Small = bit_or(Small, bit_and(bit_and(Positive, NonZero), OneBits));
-    } else if constexpr (R == std::round_toward_neg_infinity) {
-      Small =
-          bit_or(Small, bit_and(_mm_andnot_si128(Positive, NonZero), OneBits));
+    if constexpr (Directed) {
+      const storage_type NonZero = less_nonnegative(Zero, Abs);
+      Small = bit_or(Small, bit_and(bit_and(Away, NonZero), OneBits));
     } else if constexpr (R == std::round_to_nearest) {
       const storage_type HalfBits = Splat((exponent_bias - 1) << mantissa_bits);
       Small = bit_or(Small, bit_and(less_nonnegative(HalfBits, Abs), OneBits));
@@ -370,22 +371,22 @@ template <class T, simd_size_type N> struct simd_backend<T, m128i_abi<N>> {
     // so both stay nonnegative also in lanes that the result discards.
     const storage_type Fraction = bit_and(Abs, FractionMask);
     const storage_type Truncated = _mm_andnot_si128(FractionMask, A);
-    [[maybe_unused]] const storage_type HasFraction =
-        less_nonnegative(Zero, Fraction);
-    storage_type Up = Zero;
-    if constexpr (R == std::round_toward_infinity) {
-      Up = bit_and(HasFraction, Positive);
-    } else if constexpr (R == std::round_toward_neg_infinity) {
-      Up = _mm_andnot_si128(Positive, HasFraction);
+    [[maybe_unused]] const auto AddUnit = [&](const storage_type &Up) {
+      return signed_backend::add(Truncated, bit_and(Up, Unit));
+    };
+    storage_type Middle = Truncated;
+    if constexpr (Directed) {
+      const storage_type HasFraction = less_nonnegative(Zero, Fraction);
+      Middle = AddUnit(bit_and(Away, HasFraction));
     } else if constexpr (R == std::round_to_nearest) {
+      // Truncation keeps the bit of Unit, so Abs gives its parity.
       const storage_type Half = unsigned_backend::shr(Unit, 1);
       const storage_type Odd =
-          bit_not(signed_backend::eq(bit_and(Truncated, Unit), Zero));
-      Up = bit_or(less_nonnegative(Half, Fraction),
-                  bit_and(signed_backend::eq(Fraction, Half), Odd));
+          bit_not(signed_backend::eq(bit_and(Abs, Unit), Zero));
+      Middle =
+          AddUnit(bit_or(less_nonnegative(Half, Fraction),
+                         bit_and(signed_backend::eq(Fraction, Half), Odd)));
     }
-    const storage_type Middle =
-        signed_backend::add(Truncated, bit_and(Up, Unit));
 
     // |A| >= 2^mantissa_bits is already integral, infinite or NaN. A NaN gets
     // its quiet bit set.
