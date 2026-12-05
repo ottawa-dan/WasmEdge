@@ -932,6 +932,28 @@ TEST(WastRunnerTest, InstantiationPhases) {
       "wrong phase");
 }
 
+// A failed instantiation that wrote a function into an imported table keeps
+// the function callable after a later instantiation fails at an import.
+TEST(WastRunnerTest, FailedInstanceOutlivesLinkError) {
+  runWastScript("wasmedgeWastFailedInstance",
+                R"wast((module $Mt
+  (type $t (func (result i32)))
+  (table (export "tab") 1 funcref)
+  (func (export "call") (result i32) (call_indirect (type $t) (i32.const 0))))
+(register "Mt" $Mt)
+(assert_trap
+  (module
+    (table (import "Mt" "tab") 1 funcref)
+    (func $f (result i32) (i32.const 42))
+    (elem (i32.const 0) $f)
+    (func $h unreachable)
+    (start $h))
+  "unreachable")
+(assert_unlinkable (module (import "Mt" "missing" (func))) "unknown import")
+(assert_return (invoke $Mt "call") (i32.const 42))
+)wast");
+}
+
 // A bare (ref) matches a reference of the any hierarchy that is not null. A
 // function or an external reference does not match it.
 TEST(WastRunnerTest, BareRefResult) {
